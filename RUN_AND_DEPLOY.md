@@ -156,14 +156,14 @@ The app sends one transactional email per completed photo test (and on-demand re
 
 ## 8. Background processing
 
-The AI pipeline runs in `/api/cron/process`. There are two ways it gets triggered:
+The AI pipeline lives in `lib/process-test.ts`. There are two ways it gets triggered:
 
-1. **Immediately after payment** — the Stripe webhook calls `/api/cron/process` with `{ testId }`. This works on Vercel; runtime is up to 5 minutes (`maxDuration = 300`).
-2. **Recurring fallback** — `vercel.json` registers a cron entry that hits `/api/cron/process` every 5 minutes and drains any test left in the `queued` state.
+1. **Immediately after payment** — the Stripe webhook marks the test `queued`, answers Stripe, and keeps running `processTest(testId)` in the same invocation through Vercel's `waitUntil`. Runtime is up to 5 minutes (`maxDuration = 300`).
+2. **On demand** — `/api/cron/process` runs the same pipeline. `POST` with `{ "testId": "..." }` processes that test; `GET`, or `POST` without a `testId`, processes the oldest `queued` test. No schedule is registered (`vercel.json` is empty); add a Vercel cron entry for this route if you want a recurring fallback.
 
-Auth: the route accepts the secret as `Authorization: Bearer <CRON_SECRET>`, an `x-cron-secret` header, or `?secret=...` query. **Vercel cron sends `Authorization: Bearer ${CRON_SECRET}` automatically** when `CRON_SECRET` is set as an env var.
+Auth: the route accepts the secret as `Authorization: Bearer <CRON_SECRET>`, an `x-cron-secret` header, or `?secret=...` query. Vercel cron sends `Authorization: Bearer ${CRON_SECRET}` automatically when `CRON_SECRET` is set as an env var.
 
-You can also kick off a run manually:
+To kick off a run manually:
 
 ```bash
 curl -X POST https://your-domain.com/api/cron/process \
@@ -212,7 +212,7 @@ Supabase itself is fully managed — no deploy step. Just make sure you've run t
 2. Sign up with a new email. (If you required email confirmation in Supabase, click the confirmation link.)
 3. Upload 2–10 photos on `/upload`, pick an audience, continue.
 4. Pay with the Stripe test card `4242 4242 4242 4242` (any future date, any CVC). You should land on `/submitted/<id>`.
-5. Wait for the webhook to flip the test to `queued`, then the cron (or webhook trigger) to flip it to `processing` and finally `completed`.
+5. Wait for the webhook to flip the test to `queued`, then `processing`, and finally `completed`.
 6. You should receive the "Your MatchFrame report is ready" email.
 7. The dashboard shows the test as **Completed**; clicking it opens the full report at `/report/<id>`.
 
@@ -224,7 +224,7 @@ Supabase itself is fully managed — no deploy step. Just make sure you've run t
 |---|---|
 | "Could not start checkout" | `STRIPE_SECRET_KEY` missing or wrong, or you're in live mode with test keys (or vice-versa). |
 | Webhook signature errors | `STRIPE_WEBHOOK_SECRET` doesn't match the endpoint you're calling. In dev it must match the secret printed by `stripe listen`. |
-| Tests stuck in `queued` forever | Cron isn't running. Check Vercel → Cron, or hit `/api/cron/process` manually with the `Authorization: Bearer` header. |
+| Tests stuck in `queued` forever | The webhook's background run was cut off before it started processing. Check the function logs, then hit `/api/cron/process` manually with the `Authorization: Bearer` header. |
 | Tests stuck in `processing` | OpenAI request timed out or errored. Check the function logs in Vercel; the route catches errors and flips the test to `failed`. |
 | Photos won't display in the report | Signed-URL TTL expired (1 hour). Refresh the page; URLs are minted server-side per request. |
 | "RLS violation" errors in webhooks | The webhook must use the service-role client (`createAdminClient`), not the user-scoped one. This is wired correctly in `app/api/stripe/webhook/route.ts`. |
@@ -250,7 +250,7 @@ app/
     photo-tests/                 Creates the PhotoTest + Photo rows
     checkout/                    Creates a Stripe Checkout session
     stripe/webhook/              Stripe webhook handler
-    cron/process/                The AI pipeline runner (cron + webhook-triggered)
+    cron/process/                Runs the AI pipeline on demand (needs CRON_SECRET)
     reports/[id]/email/          Re-send the report by email
     account/                     DELETE = wipe user data
 components/                      Shared UI (header, photo frame, report view, etc.)
